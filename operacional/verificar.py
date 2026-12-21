@@ -1,4 +1,5 @@
 """Auditoria offline do lote DSTUDIUM 0002. Nenhum acesso à rede."""
+# Adaptado de dstudiumbr/sorteios-evidencias, operacional/verificar.py @ 8a0027c4fff37262f658ea39ce0042f28a4e48a9
 import argparse
 import base64
 import json
@@ -7,11 +8,11 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
-from hashlib import sha256, sha512
+from hashlib import new, sha256, sha512
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from asn1crypto import tsp, cms, x509 as ax
+from asn1crypto import tsp
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
@@ -25,7 +26,6 @@ ICP = "caa53fc6091c6951887c976e378f6ef89aa6377c55d97b6475422b71ed7e9b17"
 ACT = "a9f97e705c85772e3d1c87f2a49d2df530f5031cfc471eab223a30f5a78c56da"
 NIST = "5d550643b6400d4341550a9b14aedd0b4fac33ae5deb7d8247b6b4f799c13306"
 OID = "2.16.76.1.6.6"
-ALVARA = "1.3.6.1.4.1.44588.100.4.2.1"
 DOMINIO = b"DSTUDIUM-SORTEIOS-PRD-TRUST-v1\x00"
 PAPEIS = ["operador", "custodiante", "testemunha", "auditor"]
 DATAS = dict(zip(["0002", "0003", "0004", "0005", "0006"], [
@@ -120,13 +120,18 @@ def baixar_local(pasta, chave):
     return raw, doc
 
 
+DOMINIO_UNICO = b"DSTUDIUM-SORTEIOS-PRD-TRUST-GITHUB-v1\x00"
+
+
 class Confianca:
     def __init__(self, pasta, pin):
         self.pasta = pasta
         arquivo = ler(pasta, "catalogo.json")
         exigir(h(arquivo) == pin, "catálogo externo divergente")
         c = objeto(arquivo)
-        campos(c, "politica seguranca governanca revogacoes observado resultados")
+        self.pub = c.get("politica_pub")
+        campos(c, "politica revogacoes observado resultados " +
+               ("politica_pub" if self.pub is not None else "seguranca governanca"))
         self.resultados = c["resultados"]
         exigir(type(self.resultados) is dict and set(self.resultados) <= set(DATAS))
         self.agora = data(c["observado"])
@@ -137,26 +142,61 @@ class Confianca:
             self.revogacoes[digest] = data(instante)
         raw = ler(pasta, "politica.json")
         exigir(h(raw) == c["politica"], "versão da política")
-        for papel in ("seguranca", "governanca"):
-            chave = ed25519.Ed25519PublicKey.from_public_bytes(hexadec(c[papel]))
-            chave.verify(ler(pasta, papel+".sig", 64), DOMINIO+raw)
-        p = self.p = objeto(raw)
-        campos(p, "inicio fim chaves repositorio testemunha nist eat delegacao")
-        exigir(p["repositorio"] == REPO and re.fullmatch("[a-z0-9-]+(?:[.][a-z0-9-]+)+", p["testemunha"])
-               and p["testemunha"] != "dstudium.com"
-               and not p["testemunha"].endswith((".dstudium.com", ".local", ".test", ".invalid", ".localhost")))
-        exigir(len(p["chaves"]) == 4 and len(set(map(hexadec, [
-            *p["chaves"], c["seguranca"], c["governanca"]]))) == 6, "papéis sobrepostos")
-        self.material(p["delegacao"])
+        self.p = self._versao(raw, c, "")
         self.usados = set()
+        self.versoes = []
+        hashes = self.p.get("historico_v1", [])
+        exigir(type(hashes) is list and len(hashes) <= 256, "histórico inválido")
+        for i, digest in enumerate(hashes):
+            antiga = self._versao(self.material(digest), c, digest + ".")
+            exigir(antiga.get("historico_v1", []) == hashes[:i], "histórico divergente")
+            exigir(all(antiga.get(k) == self.p.get(k) for k in ("chaves", "delegacao", "testemunha", "registro", "assinatura")),
+                   "perfil do lote divergente")
+            self.versoes.append(antiga)
+        self.versoes.append(self.p)
+        for antes, depois in zip(self.versoes, self.versoes[1:]):
+            exigir(data(antes["fim"]) <= data(depois["inicio"]), "políticas sobrepostas")
+
+    def _versao(self, raw, c, prefixo):
+        p = objeto(raw)
+        github = p.get("registro") == "github-bry-v1"
+        simples = "assinatura" in p
+        exigir(simples == (self.pub is not None), "catálogo incompatível")
+        if simples:
+            exigir(github and p["assinatura"] == "ed25519-unica-v1", "assinatura desconhecida")
+            exigir(hexadec(self.pub).hex() == self.pub)
+            ed25519.Ed25519PublicKey.from_public_bytes(hexadec(self.pub)).verify(
+                ler(self.pasta, prefixo+"politica.sig", 64), DOMINIO_UNICO+raw)
+        else:
+            for papel in ("seguranca", "governanca"):
+                chave = ed25519.Ed25519PublicKey.from_public_bytes(hexadec(c[papel]))
+                chave.verify(ler(self.pasta, prefixo+papel+".sig", 64), DOMINIO+raw)
+        campos(p, "inicio fim chaves repositorio nist " + ("registro" if github else "testemunha delegacao") +
+               (" assinatura" if simples else "") + (" eat" if "eat" in p else "") +
+               (" historico_v1" if "historico_v1" in p else ""))
+        exigir(data(p["inicio"]) < data(p["fim"]), "janela inválida")
+        if github:
+            exigir(p["repositorio"] == REPO and len(p["chaves"]) == 3)
+            autoridades = [self.pub] if simples else [c["seguranca"], c["governanca"]]
+            exigir(len(set(map(hexadec, [*p["chaves"], *autoridades]))) == 3+len(autoridades),
+                   "papéis sobrepostos")
+        else:
+            exigir(p["repositorio"] == REPO and re.fullmatch("[a-z0-9-]+(?:[.][a-z0-9-]+)+", p["testemunha"])
+                   and p["testemunha"] != "dstudium.com"
+                   and not p["testemunha"].endswith((".dstudium.com", ".local", ".test", ".invalid", ".localhost")))
+            exigir(len(p["chaves"]) == 4 and len(set(map(hexadec, [
+                *p["chaves"], c["seguranca"], c["governanca"]]))) == 6, "papéis sobrepostos")
+            self.material(p["delegacao"])
+        exigir(type(p["nist"]) is list and p["nist"], "catálogo NIST ausente")
         anterior = None
         for e in p["nist"]:
             campos(e, "cadeia inicio fim certificateId autorizacao")
             a, b = data(e["inicio"]), data(e["fim"])
-            exigir(e["cadeia"] == 2 and a < b and (anterior is None or anterior <= a)
+            exigir(type(e["cadeia"]) is int and e["cadeia"] == 2 and a < b and (anterior is None or anterior <= a)
                    and hexadec(e["certificateId"], 64).hex() == e["certificateId"], "rotação NIST")
             self.material(e["autorizacao"])
             anterior = b
+        return p
 
     def material(self, digest):
         exigir(hexadec(digest).hex() == digest)
@@ -165,8 +205,11 @@ class Confianca:
         return raw
 
     def vigente(self, t):
-        exigir(data(self.p["inicio"]) <= t < data(self.p["fim"]) and t <= self.agora,
-               "fora da janela de confiança")
+        for p in self.versoes:
+            if data(p["inicio"]) <= t < data(p["fim"]) and t <= self.agora:
+                self.p = p
+                return
+        raise ValueError("fora da janela de confiança")
 
     def assinatura(self, papel, uso, doc, assinatura):
         pk = hexadec(self.p["chaves"][PAPEIS.index(papel)])
@@ -174,19 +217,44 @@ class Confianca:
         ed25519.Ed25519PublicKey.from_public_bytes(pk).verify(dec(assinatura), msg)
 
     def autorizar(self, prova, acao, alvo, t, ate=None):
-        campos(prova, "dados operador custodiante")
         a = prova["dados"]
-        campos(a, "inicio expira nonce indice repositorio acao"+(" documentos" if acao == "emitir" else ""))
-        exigir((a["acao"], a["repositorio"], a["indice"]) == (acao, REPO, alvo), "escopo")
+        unica = a["acao"] == "lote-v3"
+        github = self.p.get("registro") == "github-bry-v1"
+        exigir(not github or unica, "ordem incompatível")
+        if unica:
+            self.vigente(data(a["inicio"]))
+            campos(prova, "dados operador")
+            campos(a, "inicio expira nonce indice repositorio acao escopo")
+            usuario = a["escopo"]["usuario_sha256"]
+            exigir(hexadec(usuario).hex() == usuario)
+            _, indice = manifestos()
+            esperado = dict(lote="0002", itens=objeto(indice)["itens"], metodologia="DSTUDIUM-NIST-v1",
+                            creditos=1, publicar=True, automatica=True, usuario_sha256=usuario)
+            if github:
+                esperado["registro"] = "github-bry-v1"
+                if self.pub is not None:
+                    esperado.update(politica_sha256=h(canon(self.p)),
+                                    chave_politica_sha256=h(hexadec(self.pub)))
+            exigir(canon(a["escopo"]) == canon(esperado) and a["repositorio"] == REPO
+                   and a["indice"] == h(indice) == alvo and acao in ("emitir", "divulgar")
+                   and data(a["expira"]) <= data(DATAS["0002"])-timedelta(hours=26), "escopo do lote")
+        else:
+            campos(prova, "dados operador custodiante")
+            campos(a, "inicio expira nonce indice repositorio acao"+(" documentos" if acao == "emitir" else ""))
+            exigir((a["acao"], a["repositorio"], a["indice"]) == (acao, REPO, alvo), "escopo")
         self.vigente(t)
         limite = ate or t
         exigir(data(a["inicio"]) <= t <= limite < data(a["expira"]) <= data(a["inicio"])+15*MINUTO,
                "autorização vencida")
         nonce = dec(a["nonce"])
+        if unica and acao == "divulgar":
+            exigir(nonce in self.usados, "emissão ausente")
+            exigir(h(nonce) not in self.revogacoes or self.revogacoes[h(nonce)] > limite, "revogação")
+            nonce = sha256(b"divulgar-v3\0"+nonce).digest()
         exigir(len(nonce) == 32 and nonce not in self.usados, "replay")
         self.usados.add(nonce)
         exigir(h(nonce) not in self.revogacoes or self.revogacoes[h(nonce)] > limite, "revogação")
-        for papel in PAPEIS[:2]:
+        for papel in (("operador",) if unica else PAPEIS[:2]):
             self.assinatura(papel, "autorizar", a, prova[papel])
 
 
@@ -196,7 +264,9 @@ def manifestos():
     for numero, t in DATAS.items():
         ms = int(data(t).timestamp())*1000
         m[numero] = canon(dict(id=numero, instante_utc=t, ambiente="prd", lote_id="0002",
-            schema="DSTUDIUM-MANIFESTO-operacional-v1", metodo="DSTUDIUM-NIST-v1",
+            schema="DSTUDIUM-MANIFESTO-automatico-v2", metodo="DSTUDIUM-NIST-v1",
+            execucao=dict(modo="automatica", intervalo_s=60, prazo_s=86400,
+                          fonte="somente-par-nominal", expiracao="sem-resultado"),
             algoritmo="SHA-512", fonte=BASE+"pulse/time/", cadeia=2, pulso_ms=ms,
             anterior_ms=ms-60000, periodo_ms=60000, quantidade=5, universo=100000,
             digitos=5, repeticoes=True, limiar=4294900000, candidatos=1024))
@@ -226,8 +296,12 @@ def cadeia(raiz, cas, listas, folha, t, finalidade=None, token=None):
     """OpenSSL recebe somente arquivos locais com nomes constantes."""
     exe = shutil.which("openssl")
     exigir(exe and Path(exe).is_absolute(), "OpenSSL ausente")
-    exigir(not folha.extensions.get_extension_for_class(x509.BasicConstraints).value.ca and
-           folha.extensions.get_extension_for_class(x509.KeyUsage).value.digital_signature)
+    try:
+        exigir(not folha.extensions.get_extension_for_class(x509.BasicConstraints).value.ca)
+    except x509.ExtensionNotFound:
+        # A folha histórica fixada da ACT omite BasicConstraints. Nunca tratar como CA.
+        exigir(finalidade == "timestampsign" and h(folha.public_bytes(DER)) == ACT)
+    exigir(folha.extensions.get_extension_for_class(x509.KeyUsage).value.digital_signature)
     ancora, = x509.load_pem_x509_certificates(raiz)
     exigir(ancora.subject == ancora.issuer and ancora != folha)
     instante = str(int(t.timestamp()))
@@ -253,46 +327,25 @@ def cadeia(raiz, cas, listas, folha, t, finalidade=None, token=None):
                      "-CAfile", "raiz", "-untrusted", "cas", "-attime", instante)
 
 
-def verificar_alvara(trust, info, act, t):
-    e = trust.p["eat"]
-    campos(e, "act sas sct atributo vinculo revogacao")
-    exigir(e["act"] == ACT)
-    trust.material(e["vinculo"])
-    trust.material(e["revogacao"])
-    ext, = [x for x in info["extensions"] if x["extn_id"].dotted == ALVARA]
-    raw = ext["extn_value"].contents
-    exigir(raw == trust.material(e["atributo"]), "alvará não aprovado")
-    ac = cms.AttributeCertificateV2.load(raw, strict=True)
-    a = ac["ac_info"]
-    exigir(ac.dump(force=True) == raw and a["version"].native == "v2"
-           and a["signature"].dump() == ac["signature_algorithm"].dump()
-           and a["signature"]["algorithm"].native == "sha256_rsa" and len(a["attributes"]) > 0)
-    periodo = a["att_cert_validity_period"].native
-    exigir(periodo["not_before_time"] <= t-MARGEM and t+MARGEM <= periodo["not_after_time"])
-
-    def certificado(papel):
-        reg = e[papel]
-        campos(reg, "folha raiz intermediarias listas")
-        folha, = x509.load_pem_x509_certificates(trust.material(reg["folha"]))
-        cadeia(*(trust.material(reg[k]) for k in ("raiz", "intermediarias", "listas")), folha, t)
-        return folha
-
-    sas, sct = certificado("sas"), certificado("sct")
-    exigir(len({sas.subject, sct.subject, act.subject}) == 3)
-    key = sas.public_key()
-    exigir(isinstance(key, rsa.RSAPublicKey) and key.key_size >= 2048)
-    key.verify(ac["signature"].native, a.dump(), padding.PKCS1v15(), hashes.SHA256())
-    issuer = a["issuer"]
-    exigir(issuer.name == "v2_form" and issuer.chosen["base_certificate_id"].native is None
-           and issuer.chosen["object_digest_info"].native is None)
-    nome, = issuer.chosen["issuer_name"]
-    exigir(nome.name == "directory_name" and nome.chosen == ax.Certificate.load(sas.public_bytes(DER)).subject)
-    titular = a["holder"]
-    base = titular["base_certificate_id"]
-    exigir(titular["entity_name"].native is None and titular["object_digest_info"].native is None
-           and base["serial"].native == sct.serial_number and base["issuer_uid"].native is None)
-    nome, = base["issuer"]
-    exigir(nome.name == "directory_name" and nome.chosen == ax.Certificate.load(sct.public_bytes(DER)).issuer)
+def referencia_signataria(signer, cert):
+    # O único perfil ESS aceito identifica exclusivamente o signatário.
+    oids = ("1.2.840.113549.1.9.16.2.12", "1.2.840.113549.1.9.16.2.47")
+    exigir(all(a["type"].dotted not in oids for a in signer["unsigned_attrs"]))
+    atributo, = [a for a in signer["signed_attrs"] if a["type"].dotted in oids]
+    valor, = atributo["values"]
+    exigir(valor["policies"].native is None and len(valor["certs"]) == 1,
+           "perfil signingCertificate não suportado")
+    ref, = valor["certs"]
+    algoritmo = "sha1"
+    if atributo["type"].dotted == oids[1]:
+        algoritmo = ref["hash_algorithm"]["algorithm"].native
+        exigir(algoritmo in ("sha256", "sha384", "sha512"))
+    exigir(new(algoritmo, cert.dump()).digest() == ref["cert_hash"].native)
+    emissor = ref["issuer_serial"]
+    if emissor.native is not None:
+        nome, = emissor["issuer"]
+        exigir(emissor["serial_number"].native == cert.serial_number and
+               nome.name == "directory_name" and nome.chosen == cert.issuer)
 
 
 def carimbo(trust, pacote, indice):
@@ -310,6 +363,8 @@ def carimbo(trust, pacote, indice):
     enc = signed["encap_content_info"]
     exigir(enc["content_type"].native == "tst_info")
     info = enc["content"].parsed
+    exigir(all(not e["critical"].native for e in info["extensions"]), "extensão crítica desconhecida")
+    exigir(all(v.name == "certificate" for v in signed["certificates"]), "perfil CMS não suportado")
     exigir(info["nonce"].native == req["nonce"].native and info["policy"].native == OID)
     for obj in (req, info):
         marca = obj["message_imprint"]
@@ -326,6 +381,7 @@ def carimbo(trust, pacote, indice):
            and signer["digest_algorithm"]["algorithm"].native in {"sha256", "sha384", "sha512"})
     c, = [v.chosen for v in signed["certificates"] if v.name == "certificate"
           and v.chosen.issuer == sid.chosen["issuer"] and v.chosen.serial_number == sid.chosen["serial_number"].native]
+    referencia_signataria(signer, c)
     act = x509.load_der_x509_certificate(c.dump())
     eku = act.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
     exigir(h(c.dump()) == ACT and eku.critical and list(eku.value) == [x509.ExtendedKeyUsageOID.TIME_STAMPING])
@@ -340,7 +396,6 @@ def carimbo(trust, pacote, indice):
                crl.is_signature_valid(por_nome[crl.issuer].public_key()), "LCR inválida")
     cadeia(raiz.public_bytes(PEM), b"".join(c.public_bytes(PEM) for c in cas),
            b"".join(l.public_bytes(PEM) for l in listas), act, t, "timestampsign", (q, r))
-    verificar_alvara(trust, info, act, t)
     return t+MARGEM
 
 
@@ -415,6 +470,41 @@ def beacon(trust, raws, pki, nominal):
     return saida
 
 
+def compacto(pasta, numero, pin):
+    """Pasta do ZIP público extraído. O pin deve vir de outro canal."""
+    exigir(numero in DATAS)
+    lote = ler(pasta, "lote.json", 76800000)
+    doc = objeto(lote)
+    resultado = ler(pasta, "resultado.json")
+    r = objeto(resultado)
+    originais = {"manifesto.json": doc["manifestos"][numero], "indice.json": doc["indice"],
+                 "lote.tsq": doc["tsq"], "lote.tsr": doc["tsr"],
+                 "anterior.json": r["pulsos"][0], "nominal.json": r["pulsos"][1]}
+    for nome, valor in originais.items():
+        exigir(ler(pasta, nome) == dec(valor), "original divergente")
+    with TemporaryDirectory() as tmp:
+        destino = Path(tmp)
+
+        def partes(raw):
+            refs = []
+            for i in range(0, len(raw), 600000):
+                bloco = raw[i:i+600000]
+                ref = "prd-parte-" + h(bloco)
+                (destino / (ref+".json")).write_bytes(canon(dict(base64=base64.b64encode(bloco).decode())))
+                refs.append(ref)
+            return refs
+
+        for chave, raw in [(LOTE, lote), ("prd-resultado-"+numero, resultado),
+                           ("prd-divulgacao-0002" if r["recibo"].get("modelo") == "github-bry-v1"
+                            else "prd-recibo-0002", ler(pasta, "recibo.json"))]:
+            if len(raw) > 1000000:
+                raw = canon(dict(fragmentos=[k[10:] for k in partes(raw)], sha256=h(raw)))
+            (destino / (chave+".json")).write_bytes(raw)
+        for nome in ("ca.pem", "folha.pem", "listas.pem", "root.pem"):
+            exigir(partes(ler(pasta, nome, 32*1024*1024)) == r["partes"][nome])
+        return auditar(destino, numero, pasta / "confianca", pin)
+
+
 def compromisso(trust, pasta):
     raw, pacote = baixar_local(pasta, LOTE)
     campos(pacote, "ambiente indice manifestos emissao tsq tsr inicio fim intermediarias lcrs")
@@ -425,12 +515,38 @@ def compromisso(trust, pasta):
     corte = data(DATAS["0002"])-timedelta(hours=26)
     exigir(data("2026-12-20T02:00:00Z") < inicio <= fim < corte, "janela do lote")
     trust.autorizar(pacote["emissao"], "emitir", h(indice), inicio)
-    docs = pacote["emissao"]["dados"]["documentos"]
-    exigir(set(docs) == set(m))
-    for numero in m:
-        trust.assinatura("auditor", "confirmar-data",
-                         dict(id=numero, instante=DATAS[numero], manifesto=h(m[numero])), docs[numero])
+    unica = pacote["emissao"]["dados"]["acao"] == "lote-v3"
+    if not unica:
+        docs = pacote["emissao"]["dados"]["documentos"]
+        exigir(set(docs) == set(m))
+        for numero in m:
+            trust.assinatura("auditor", "programar-extracao",
+                             dict(id=numero, instante=DATAS[numero], manifesto=h(m[numero])), docs[numero])
     superior = carimbo(trust, pacote, indice)
+    if trust.p.get("registro") == "github-bry-v1":
+        registro_raw, registro = baixar_local(pasta, "prd-divulgacao-0002")
+        campos(registro, "modelo dados divulgacao reserva")
+        exigir(registro["modelo"] == "github-bry-v1")
+        d, prova, reserva = registro["dados"], registro["divulgacao"], registro["reserva"]
+        campos(prova, "instante autorizacao")
+        exigir(canon(prova["autorizacao"]) == canon(pacote["emissao"]), "ordem substituída")
+        campos(d, "repositorio caminho sha256 commit http_utc utc")
+        campos(reserva, "repositorio caminho sha256 commit http_utc")
+        vinculo = dict(autorizacao=pacote["emissao"], inicio=pacote["inicio"], tsq=pacote["tsq"])
+        marcador = canon(dict(lote=LOTE, reserva=h(canon(vinculo))))
+        exigir(reserva["sha256"] == h(marcador) and d["sha256"] == h(raw))
+        for item, nome in ((reserva, "prd-reserva-0002"), (d, LOTE)):
+            exigir(item["repositorio"] == REPO and re.fullmatch("[a-f0-9]{40}", item["commit"])
+                   and item["caminho"] == f"evidencias/{nome}.json", "referência GitHub")
+        visto, instante = data(d["utc"]), data(prova["instante"])
+        http = data(d["http_utc"])
+        exigir(inicio.replace(microsecond=0) <= data(reserva["http_utc"]) <= fim+timedelta(seconds=5))
+        exigir(superior <= instante <= visto < corte and instante.replace(microsecond=0) <= http < corte
+               and abs((visto-http).total_seconds()) <= 5 and http < data(pacote["emissao"]["dados"]["expira"])
+               and reserva["commit"] != d["commit"], "divulgação tardia ou inconsistente")
+        trust.vigente(visto)
+        trust.autorizar(prova["autorizacao"], "divulgar", h(indice), instante, visto)
+        return m, h(raw), h(registro_raw), registro, pacote["emissao"]["dados"]
     recibo_raw, recibo = baixar_local(pasta, "prd-recibo-0002")
     campos(recibo, "dados assinatura divulgacao")
     d, prova = recibo["dados"], recibo["divulgacao"]
@@ -444,14 +560,18 @@ def compromisso(trust, pasta):
     visto, instante = data(d["utc"]), data(prova["instante"])
     exigir(superior <= instante <= visto and superior <= visto-erro and visto+erro < corte, "anterioridade")
     trust.vigente(visto)
-    trust.autorizar(prova["autorizacao"], "divulgar", h(raw), instante, visto)
-    return m, h(raw), h(recibo_raw), recibo
+    if unica:
+        exigir(canon(prova["autorizacao"]) == canon(pacote["emissao"]), "ordem substituída")
+    else:
+        exigir(prova["autorizacao"]["dados"]["acao"] == "divulgar")
+    trust.autorizar(prova["autorizacao"], "divulgar", h(indice) if unica else h(raw), instante, visto)
+    return m, h(raw), h(recibo_raw), recibo, pacote["emissao"]["dados"]
 
 
 def auditar(pasta, numero, externa, pin):
     exigir(numero in DATAS and pasta.resolve() != externa.resolve())
     trust = Confianca(externa, pin)
-    m, lote, hash_recibo, recibo = compromisso(trust, pasta)
+    m, lote, hash_recibo, recibo, emissao = compromisso(trust, pasta)
     raw, r = baixar_local(pasta, "prd-resultado-"+numero)
     exigir(trust.resultados.get(numero) == h(raw), "resultado não autenticado pelo catálogo")
     campos(r, "ambiente id compromisso autorizacao recibo pulsos pki partes liberacao calculo")
@@ -461,17 +581,27 @@ def auditar(pasta, numero, externa, pin):
     pki = {k: juntar(pasta, refs, 32*1024*1024) for k, refs in r["partes"].items()}
     exigir(r["pki"] == {k: h(b) for k, b in pki.items()}, "hash PKI")
     pulsos = list(map(dec, r["pulsos"]))
-    fonte = dict(id=numero, lote=lote, recibo=hash_recibo, pulsos=list(map(h, pulsos)), pki=r["pki"])
-    trust.assinatura("auditor", "validar-fonte", fonte, r["liberacao"])
+    ordem = recibo["divulgacao"]["autorizacao"]
+    unica = emissao["acao"] == "lote-v3"
+    exigir(r["liberacao"] == (ordem["operador"] if unica else emissao["documentos"][numero]),
+           "programação divergente")
     prova = r["autorizacao"]
-    campos(prova, "autorizacao instante")
+    campos(prova, "manifesto instante")
+    exigir(prova["manifesto"] == h(m[numero]), "manifesto divergente")
     nominal, executado = data(DATAS[numero]), data(prova["instante"])
-    exigir(nominal <= executado)
-    trust.autorizar(prova["autorizacao"], "executar", h(canon(fonte)), executado)
+    exigir(nominal <= executado < nominal + timedelta(hours=24), "prazo da extração")
+    trust.vigente(executado)
+    origem = dec(emissao["nonce"])
+    divulgacao = sha256(b"divulgar-v3\0"+origem).digest() if unica else dec(ordem["dados"]["nonce"])
+    nonce = sha256(b"resultado-v2\0" + origem + sha256(m[numero]).digest()).digest()
+    for chave in (origem, divulgacao, nonce):
+        exigir(h(chave) not in trust.revogacoes or trust.revogacoes[h(chave)] > executado, "revogação")
     calculo = reproduzir(m[numero], beacon(trust, pulsos, pki, nominal))
     exigir(canon(calculo) == canon(r["calculo"]), "cálculo divergente")
     return dict(id=numero, lote_sha256=lote, recibo_sha256=hash_recibo, resultado_sha256=h(raw),
-                manifesto_sha256=h(m[numero]), testemunho=recibo["dados"]["utc"],
+                manifesto_sha256=h(m[numero]),
+                **({"releitura_github": recibo["dados"]["utc"], "testemunho_independente": False}
+                   if "modelo" in recibo else {"testemunho": recibo["dados"]["utc"]}),
                 numeros=calculo["numeros"], catalogo_sha256=pin)
 
 
@@ -479,11 +609,12 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("evidencias", type=Path)
     cli.add_argument("numero", choices=list(DATAS))
-    cli.add_argument("confianca", type=Path)
+    cli.add_argument("confianca", type=Path, nargs="?", help="omita para o ZIP extraído")
     cli.add_argument("sha256_catalogo")
     args = cli.parse_args()
     try:
-        resultado = auditar(args.evidencias, args.numero, args.confianca, args.sha256_catalogo)
+        resultado = (auditar(args.evidencias, args.numero, args.confianca, args.sha256_catalogo)
+                     if args.confianca else compacto(args.evidencias, args.numero, args.sha256_catalogo))
     except Exception as erro:
         sys.exit(f"Auditoria inconclusiva ou recusada ({type(erro).__name__}).")
     print(json.dumps(resultado, sort_keys=True))

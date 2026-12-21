@@ -32,13 +32,13 @@ def b64(b):
     return b64encode(b).decode()
 
 
-def cert(nome, pai=None, ca=False, bits=2048):
+def cert(nome, pai=None, ca=False, bits=2048, fim=FIM):
     key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
     dn = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, nome)])
     assinatura = pai[1] if pai else key
     c = (x509.CertificateBuilder().subject_name(dn).issuer_name(pai[0].subject if pai else dn)
          .public_key(key.public_key()).serial_number(x509.random_serial_number())
-         .not_valid_before(v.data(INICIO)).not_valid_after(v.data(FIM))
+         .not_valid_before(v.data(INICIO)).not_valid_after(v.data(fim))
          .add_extension(x509.BasicConstraints(ca, None), True)
          .add_extension(x509.KeyUsage(not ca, False, False, False, False, ca, ca, False, False), True)
          .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)
@@ -71,18 +71,24 @@ def alvara(sas, sct):
     return cms.AttributeCertificateV2(dict(ac_info=a, signature_algorithm=alg, signature=sig)).dump()
 
 
-def selar(act, der, indice):
+def selar(act, der, indice, pedido=None, *, critica=False, extras=(), tipo="signing_certificate_v2"):
     c = ax.Certificate.load(act[0].public_bytes(v.DER))
     algoritmo = dict(algorithm="sha256")
     marca = dict(hash_algorithm=algoritmo, hashed_message=sha256(indice).digest())
     req = tsp.TimeStampReq(dict(version="v1", message_imprint=marca, req_policy=v.OID, nonce=565, cert_req=True))
-    info = tsp.TSTInfo(dict(version="v1", message_imprint=marca, nonce=565, policy=v.OID,
+    if pedido is not None:
+        req = tsp.TimeStampReq.load(pedido, strict=True)
+    info = tsp.TSTInfo(dict(version="v1", message_imprint=marca, nonce=req["nonce"].native, policy=v.OID,
         gen_time=T, serial_number=66, accuracy=dict(millis=500),
-        extensions=[dict(extn_id=v.ALVARA, extn_value=der)]))
+        extensions=None if der is None else [dict(extn_id="1.3.6.1.4.1.44588.100.4.2.1",
+                                                 critical=critica, extn_value=der)]))
+    import hashlib
+    h = "sha256" if tipo == "signing_certificate_v2" else "sha1"
+    refs = [dict(cert_hash=hashlib.new(h, valor).digest()) for valor in (c.dump(), *extras)]
     attrs = cms.CMSAttributes([
         dict(type="content_type", values=["tst_info"]),
         dict(type="message_digest", values=[sha256(info.dump()).digest()]),
-        dict(type="signing_certificate_v2", values=[dict(certs=[dict(cert_hash=sha256(c.dump()).digest())])])])
+        dict(type=tipo, values=[dict(certs=refs)])])
     signer = dict(version="v1", digest_algorithm=algoritmo, signed_attrs=attrs,
         sid=dict(issuer_and_serial_number=dict(issuer=c.issuer, serial_number=c.serial_number)),
         signature_algorithm=dict(algorithm="rsassa_pkcs1v15"),
@@ -94,11 +100,11 @@ def selar(act, der, indice):
     return b64(req.dump()), b64(r.dump())
 
 
-def pulso(par, i, anterior):
+def pulso(par, i, anterior, nominal=N):
     url = v.BASE+"chain/2/pulse/"
     vazio = bytes(64).hex()
     d = dict(uri=url+str(i), version="2.0", cipherSuite=0, period=60000, chainIndex=2, pulseIndex=i,
-        timeStamp=(N if anterior else N-v.MINUTO).strftime("%Y-%m-%dT%H:%M:00.000Z"),
+        timeStamp=(nominal if anterior else nominal-v.MINUTO).strftime("%Y-%m-%dT%H:%M:00.000Z"),
         certificateId=par[0].fingerprint(hashes.SHA512()).hex(),
         localRandomValue=vazio, external=dict(sourceId=vazio, statusCode=0, value=vazio),
         listValues=[dict(type=k, uri=url+str(i-1), value=anterior or vazio)
@@ -110,7 +116,7 @@ def pulso(par, i, anterior):
     return v.canon(dict(pulse=d)), d["outputValue"]
 
 
-def montar(ev, ext):
+def montar(ev, ext, executar=None, *, github=False):
     def material(b):
         (ext/v.h(b)).write_bytes(b)
         return v.h(b)
@@ -118,7 +124,7 @@ def montar(ev, ext):
     raiz = cert("RAIZ TESTE", ca=True)
     a = cert("CA TESTE", raiz, True)
     b = cert("SUB TESTE", a, True)
-    act, sas, sct = [cert(nome+" TESTE", b) for nome in ("ACT", "SAS", "SCT")]
+    act = cert("ACT TESTE", b)
     nist = cert("engine.beacon.nist.gov", b, bits=4096)
     listas = list(map(crl, [raiz, a, b]))
     root = raiz[0].public_bytes(v.PEM)
@@ -128,26 +134,26 @@ def montar(ev, ext):
            "listas.pem": b"".join(x.public_bytes(v.PEM) for x in listas), "root.pem": root,
            "folha.pem": nist[0].public_bytes(v.PEM)}
 
-    def cadeia(par):
-        return dict(folha=material(par[0].public_bytes(v.PEM)), raiz=material(root),
-                    intermediarias=material(pki["ca.pem"]), listas=material(pki["listas.pem"]))
-
-    der = alvara(sas, sct)
+    der = None
     marca = material(b"SINTETICO SEM VALIDADE")
-    eat = dict(act=v.h(act[0].public_bytes(v.DER)), sas=cadeia(sas), sct=cadeia(sct),
-               atributo=material(der), vinculo=marca, revogacao=marca)
-    chaves = {k: ed25519.Ed25519PrivateKey.generate() for k in [*v.PAPEIS, "seguranca", "governanca"]}
+    papeis = [p for p in v.PAPEIS if not github or p != "testemunha"]
+    chaves = {k: ed25519.Ed25519PrivateKey.generate() for k in [*papeis, *(("politica",) if github else ("seguranca", "governanca"))]}
 
     def pub(k):
         return chaves[k].public_key().public_bytes_raw().hex()
 
-    politica = v.canon(dict(inicio=INICIO, fim=FIM, repositorio=v.REPO, testemunha="testemunha.example.org",
-        chaves=list(map(pub, v.PAPEIS)), eat=eat, delegacao=marca,
+    politica = v.canon(dict(inicio=INICIO, fim=FIM, repositorio=v.REPO,
+        chaves=list(map(pub, papeis)),
+        **(dict(registro="github-bry-v1", assinatura="ed25519-unica-v1") if github else
+           dict(testemunha="testemunha.example.org", delegacao=marca)),
         nist=[dict(inicio=INICIO, fim=FIM, cadeia=2, autorizacao=marca,
                    certificateId=nist[0].fingerprint(hashes.SHA512()).hex())]))
     (ext/"politica.json").write_bytes(politica)
-    for k in ("seguranca", "governanca"):
-        (ext/(k+".sig")).write_bytes(chaves[k].sign(v.DOMINIO+politica))
+    if github:
+        (ext/"politica.sig").write_bytes(chaves["politica"].sign(v.DOMINIO_UNICO+politica))
+    else:
+        for k in ("seguranca", "governanca"):
+            (ext/(k+".sig")).write_bytes(chaves[k].sign(v.DOMINIO+politica))
 
     def assinar(papel, finalidade, dados):
         return b64(chaves[papel].sign(v.canon(dict(ambiente="prd", finalidade=finalidade, dados=dados))))
@@ -158,8 +164,10 @@ def montar(ev, ext):
         return dict(dados=d, operador=assinar("operador", "autorizar", d),
                     custodiante=assinar("custodiante", "autorizar", d))
 
+    if executar is not None:
+        return executar(chaves, politica, act, der, cas, listas, nist, pki, assinar)
     m, indice = v.manifestos()
-    docs = {k: assinar("auditor", "confirmar-data", dict(id=k, instante=v.DATAS[k], manifesto=v.h(x)))
+    docs = {k: assinar("auditor", "programar-extracao", dict(id=k, instante=v.DATAS[k], manifesto=v.h(x)))
             for k, x in m.items()}
     q, r = selar(act, der, indice)
     lote = v.canon(dict(ambiente="prd", indice=b64(indice), manifestos={k:b64(x) for k,x in m.items()},
@@ -182,14 +190,14 @@ def montar(ev, ext):
         (ev/(ref+".json")).write_bytes(v.canon(dict(base64=b64(x))))
         partes[k] = [ref]
     resultado = dict(id="0002", ambiente="prd", compromisso=dict(chave=v.LOTE, sha256=v.h(lote)),
-        autorizacao=dict(autorizacao=autorizar("executar", v.h(v.canon(fonte)), N+SEG), instante=(N+SEG).isoformat()),
+        autorizacao=dict(manifesto=v.h(m["0002"]), instante=(N+SEG).isoformat()),
         recibo=recibo, pulsos=list(map(b64, [p1, p2])), pki=fonte["pki"], partes=partes,
-        liberacao=assinar("auditor", "validar-fonte", fonte), calculo=v.reproduzir(m["0002"], bytes.fromhex(saida)))
+        liberacao=docs["0002"], calculo=v.reproduzir(m["0002"], bytes.fromhex(saida)))
     (ev/"prd-resultado-0002.json").write_bytes(v.canon(resultado))
     catalogo = v.canon(dict(politica=v.h(politica), seguranca=pub("seguranca"), governanca=pub("governanca"),
                            revogacoes={}, observado="2026-12-24T00:00:00Z", resultados={"0002":v.h(v.canon(resultado))}))
     (ext/"catalogo.json").write_bytes(catalogo)
-    return v.h(catalogo), dict(ACT=eat["act"], ICP=v.h(raiz[0].public_bytes(v.DER)), NIST=v.h(root),
+    return v.h(catalogo), dict(ACT=v.h(act[0].public_bytes(v.DER)), ICP=v.h(raiz[0].public_bytes(v.DER)), NIST=v.h(root),
                                datetime=Relogio)
 
 
@@ -218,7 +226,7 @@ class Auditoria(unittest.TestCase):
             ("prd-lote-0002", "tsq"), ("prd-lote-0002", "tsr"),
             ("prd-lote-0002", "manifestos.0005"), ("prd-lote-0002", "emissao.operador"),
             ("prd-recibo-0002", "assinatura"), ("prd-recibo-0002", "dados.desafio"),
-            ("prd-resultado-0002", "autorizacao.autorizacao.custodiante"),
+            ("prd-resultado-0002", "autorizacao.manifesto"),
             ("prd-resultado-0002", "calculo.v"), ("prd-resultado-0002", "liberacao")]:
             with self.subTest(caminho=caminho):
                 arquivo = self.ev/(nome+".json")
@@ -263,9 +271,9 @@ class Auditoria(unittest.TestCase):
 
     def test_diferencial_referencia_js(self):
         m = v.manifestos()[0]["0002"]
-        self.assertEqual(v.h(m), "8b635c05925287b0be3980a08eb6048af06706f6a5dcd9324fa96427a0ec31bc")
+        self.assertEqual(v.h(m), "3d38e6d33aadb2faed0941d6febe95839ca1e5e6c567b23ee5b08add4cf6eed5")
         self.assertEqual(v.reproduzir(m, bytes(range(64)))["numeros"],
-                         ["88503", "89580", "19070", "44852", "55651"])
+                         ["45728", "23986", "70216", "17068", "04877"])
 
     def test_pulsos_e_lcr(self):
         trust = v.Confianca(self.ext, self.pin)
@@ -310,3 +318,19 @@ class Auditoria(unittest.TestCase):
                 self.auditar()
         finally:
             arq.write_bytes(original)
+
+    def test_politica_unica(self):
+        with TemporaryDirectory() as tmp:
+            ext = Path(tmp)
+
+            def conferir(chaves, politica, *_):
+                pub = chaves["politica"].public_key().public_bytes_raw().hex()
+                catalogo = v.canon(dict(politica=v.h(politica), politica_pub=pub,
+                    revogacoes={}, observado="2026-12-24T00:00:00Z", resultados={}))
+                (ext/"catalogo.json").write_bytes(catalogo)
+                self.assertEqual(v.Confianca(ext, v.h(catalogo)).pub, pub)
+                (ext/"politica.sig").write_bytes(chaves["operador"].sign(v.DOMINIO_UNICO+politica))
+                with self.assertRaises(InvalidSignature):
+                    v.Confianca(ext, v.h(catalogo))
+
+            montar(ext, ext, conferir, github=True)
